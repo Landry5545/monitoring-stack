@@ -3,13 +3,22 @@ name: Deploy Monitoring Stack
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-monitoring-stack
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: self-hosted
+    timeout-minutes: 15
     steps:
-      - name: pull latest and redeploy
+      - name: Sync repo with GitHub and redeploy
         run: |
+          set -euo pipefail
           cd /home/landry5545/monitoring-stack
-          git pull origin main
-          docker compose up -d --build
+          git fetch origin main
+          git reset --hard origin/main
+          docker compose up -d --build --remove-orphans
+          docker compose ps
