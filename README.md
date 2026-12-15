@@ -1,163 +1,132 @@
-# Monitoring Stack with CI/CD Pipeline
+# Monitoring Stack with CI/CD and Centralized Logging
 
-## Network Topology
+A self-hosted observability stack for a small multi-VM lab, run with Docker Compose and redeployed automatically by a self-hosted GitHub Actions runner. It combines metrics (Prometheus, Grafana, cAdvisor, node_exporter) and logs (Loki, Promtail) in one place.
 
-This project builds on the shared lab network topology established in
-[linux-networking-lab](https://github.com/Landry5545/linux-networking-lab#network-topology).
-`server-vm` and `client-vm` communicate over the internal `labnet`
-network, with NAT adapters providing internet access independently on
-each VM.
+This repository holds three portfolio projects:
+
+| Project | Topic |
+|---|---|
+| 5 | Prometheus + Grafana metrics monitoring |
+| 6 | CI/CD: automatic redeploy on every push to `main` |
+| 9 | Centralized logging with Loki + Promtail (details in [README-project9.md](README-project9.md)) |
+
+## Network topology
+
+`server-vm` (10.10.10.10) and `client-vm` (10.10.10.20) communicate over the internal VirtualBox network `labnet`. Each VM also has a NAT adapter for internet access. The topology is described in [linux-networking-lab](https://github.com/Landry5545/linux-networking-lab#network-topology).
 
 ![Architecture diagram](images/architecture-diagram.png)
 
-## CI/CD Pipeline (Project 6)
+## What is monitored
 
-This project was extended with a self-hosted GitHub Actions runner on `server-vm`. Every push to `main` automatically redeploys the monitoring stack via Docker Compose. The runner runs as a systemd service and initiates an outbound connection to GitHub — no inbound SSH required, no ports exposed.
-
-**CI/CD Flow:** Push to GitHub → runner pulls latest → `docker compose up -d --build`
-
----
-
-A self-hosted monitoring stack for a two-VM lab environment, built on Docker Compose. Prometheus scrapes host and container metrics from both VMs; Grafana visualizes them. This is the fifth project in an ongoing IT infrastructure portfolio.
-
-## What this monitors
-
-| Target | Type | Method |
+| Target | Data | Method |
 |---|---|---|
-| `server-vm` host metrics | CPU, memory, disk, network | node_exporter (containerized) |
-| `client-vm` host metrics | CPU, memory, disk, network | node_exporter (native, systemd) |
-| Docker containers on `server-vm` | Per-container CPU/memory | cAdvisor |
+| `server-vm` host | CPU, memory, disk, network | node_exporter (container) |
+| `client-vm` host | CPU, memory, disk, network | node_exporter (native, systemd) |
+| Docker containers on `server-vm` | Per-container CPU and memory | cAdvisor |
 | Prometheus itself | Scrape health, TSDB stats | self-scrape |
+| Logs from both VMs | syslog, auth.log, Docker container logs | Promtail → Loki |
 
-## Stack
+## Services
 
-- **Prometheus** — scrapes and stores time-series metrics (15s interval, 15-day retention)
-- **Grafana** — dashboards and visualization
-- **cAdvisor** — exposes per-container resource metrics
-- **node_exporter** — exposes host-level OS metrics (one native install, one containerized — see below)
+Six containers run on `server-vm`, all on one Docker bridge network (`monitoring`). Image versions are pinned.
 
-All four services other than the native node_exporter run via a single `docker-compose.yml` on `server-vm`, joined to a custom bridge network (`monitoring`).
+| Service | Image | Published port | Role |
+|---|---|---|---|
+| prometheus | `prom/prometheus:v3.5.4` | 9090 | Metrics scraping and storage (15-day retention) |
+| grafana | `grafana/grafana:13.1.0` | 3000 | Dashboards for metrics and logs |
+| loki | `grafana/loki:3.7.4` | 3100 | Log storage (7-day retention) |
+| promtail | `grafana/promtail:3.6.8` | none | Ships syslog and Docker logs to Loki |
+| cadvisor | `gcr.io/cadvisor/cadvisor:v0.55.1` | 127.0.0.1:8080 | Container metrics (not privileged) |
+| node-exporter | `prom/node-exporter:v1.11.1` | 127.0.0.1:9101 | Host metrics for `server-vm` |
 
-## Setup
+Prometheus scrapes four targets: itself, `cadvisor:8080`, `node-exporter:9100` and `10.10.10.20:9100` (native node_exporter on `client-vm`).
+
+## Quick start
 
 ```bash
-git clone <this-repo>
+git clone https://github.com/Landry5545/monitoring-stack.git
 cd monitoring-stack
+cp .env.example .env
+nano .env          # set GRAFANA_ADMIN_USER and GRAFANA_ADMIN_PASSWORD
 docker compose up -d
+docker compose ps
 ```
 
-Edit `prometheus/prometheus.yml` to point at your own VM IPs before bringing the stack up — the file as committed uses this lab's addresses (`10.10.10.10`, `10.10.10.20`).
+- The stack refuses to start if the two Grafana variables are missing from `.env`.
+- `.env` is listed in `.gitignore`. Never commit real credentials.
+- Edit `prometheus/prometheus.yml` first if your VM addresses differ from this lab's (`10.10.10.10`, `10.10.10.20`).
+- Grafana is available at `http://<server-vm-ip>:3000`. In this lab it is reached from the host laptop through a VirtualBox NAT port-forward (`localhost:3000`).
+- Add data sources with the container names, not `localhost`: Prometheus at `http://prometheus:9090` and Loki at `http://loki:3100`.
+- Dashboards imported from Grafana.com: **1860** (Node Exporter Full) and **19908** (cAdvisor Docker Insights).
 
-Grafana is reachable at `http://<server-vm-ip>:3000` (default login `admin` / set your own password on first login). Add Prometheus as a data source at `http://prometheus:9090` — use the container name, not `localhost`, since Grafana resolves it via Docker's internal DNS on the shared network.
+## CI/CD (Project 6)
 
-Dashboards imported from Grafana.com:
-- **1860** — Node Exporter Full (host metrics)
-- **19908** — cAdvisor Docker Insights (container metrics)
+A self-hosted GitHub Actions runner on `server-vm` runs as a systemd service. It opens an outbound connection to GitHub, so no inbound SSH and no exposed ports are needed.
 
-## Architecture notes
+Every push to `main`, or a manual run from the Actions tab, triggers `.github/workflows/deploy.yml`:
 
-- `server-vm` and `client-vm` communicate over a VirtualBox internal network (`labnet`, `10.10.10.0/24`) — reused from the earlier networking lab project.
-- Grafana's port 3000 is reached from the host laptop via a VirtualBox NAT port-forward rule (host `3000` → guest `3000`), since `labnet` IPs aren't routable from outside VirtualBox.
-- UFW on each VM explicitly allows port `9100/tcp` only from known sources (the other VM's IP, and — after the issue below — the Docker bridge subnet), rather than opening it broadly.
+1. `git fetch origin main` and `git reset --hard origin/main` make the working copy on the VM identical to GitHub.
+2. `docker compose up -d --build --remove-orphans` applies the change.
+3. `docker compose ps` records the final state in the job log.
 
-## The networking problem (and why node_exporter is split two ways)
+Design choices:
+- `reset --hard` instead of `git pull`, so a stray local edit on the VM can never block a deploy. Edit files through GitHub, not on the VM.
+- `.env` is untracked, so it survives every deploy.
+- `concurrency` prevents two deploys from running at once, and a 15-minute timeout stops a hung job.
 
-This project's main lesson came from getting Prometheus to scrape `server-vm`'s own host metrics, and it's worth documenting in full because the failure mode wasn't obvious.
+## Centralized logging (Project 9)
 
-**The setup that should have worked:** node_exporter installed natively on `server-vm` via systemd, listening on `0.0.0.0:9100`. Prometheus running in a container on that same machine. The plan was to scrape it via whatever IP let the Prometheus container reach back out to its own host.
+Promtail runs in Docker on both VMs and pushes logs to Loki. The `client-vm` agent sends over `labnet` to `10.10.10.10:3100`. Logs are queried in Grafana Explore next to the metrics, for example `{job="syslog", host="client-vm"}`. Architecture, design decisions and the issues solved are in [README-project9.md](README-project9.md).
 
-**What actually happened:** every host-side IP I tried failed with the same symptom — `context deadline exceeded` — as if nothing were listening, even though `curl` from the VM's own shell confirmed node_exporter was up and serving metrics correctly on each one:
+## Security notes
 
-1. `10.10.10.10` (the VM's real LAN IP on `labnet`) — timed out
-2. `172.17.0.1` (Docker's default `docker0` bridge gateway) — timed out
-3. `172.19.0.1` (the actual gateway of this project's custom `monitoring` bridge network) — timed out
+- Grafana credentials come from `.env`, not from the repository.
+- Image versions are pinned instead of `latest`, so a deploy never changes versions unexpectedly.
+- cAdvisor runs without privileged mode and only gets `/dev/kmsg` as a device.
+- cAdvisor and node-exporter listen on `127.0.0.1` only. Prometheus reaches them over the Docker network.
+- UFW on each VM allows port `9100/tcp` only from known sources.
+- Prometheus and Loki have no authentication. This is acceptable for an isolated lab network, but it is not production-ready.
 
-Each of these is a different, more "correct" answer to "how does a container reach its host" — and all three failed identically. That consistency was the actual diagnostic signal: the problem wasn't which IP I picked, it was that **traffic from inside any Docker bridge network on this VM couldn't route back to a process on the host at all.**
+## Repository structure
 
-I ruled out the usual suspects one at a time:
-- UFW rules — confirmed correctly added and ordered (`sudo ufw status numbered`)
-- Docker's own `DOCKER-USER` iptables chain — confirmed empty, no blocking rules
-- IP forwarding — confirmed enabled (`net.ipv4.ip_forward = 1`)
-
-With config, firewall, and kernel forwarding all ruled out, the most likely remaining explanation was a host/VirtualBox-NAT-specific quirk in how `iptables` `MASQUERADE` rules were (or weren't) interacting with the bridge — something I could have kept digging into, but decided wasn't worth the time for a lab environment.
-
-**The fix:** stop trying to reach the host from inside a container, and run node_exporter *as* a container instead, on the same `monitoring` Docker network as Prometheus. Container-to-container traffic on a shared bridge network is unambiguous and was already proven to work. Mounting `/proc`, `/sys`, and `/` read-only into the node_exporter container (with `pid: host`) gives it visibility into the real host, not just its own container, so the metrics are identical to what the native install would have reported.
-
-**Takeaway:** when several theoretically-correct fixes fail in exactly the same way, that's usually a sign the layer you're debugging isn't the one that's actually broken. Pivoting to a different architecture (containerize the exporter) cost less time than continuing to chase the routing issue, and is also just a legitimate, common pattern in real Docker monitoring setups.
-
-## Repo structure
+```text
 monitoring-stack/
-├── docker-compose.yml
-├── prometheus/
-│   └── prometheus.yml
+├── .github/workflows/deploy.yml   # CI/CD: redeploy on push to main
 ├── images/
 │   └── architecture-diagram.png
-└── README.md
-
-## Project 9: Centralized Logging with Loki + Promtail
-
-Centralized log aggregation added to the monitoring stack. Loki collects logs from both lab VMs via Promtail agents, queryable directly in Grafana alongside metrics.
-
-### Architecture
-
-```mermaid
-graph TD
-    subgraph server-vm [server-vm - 10.10.10.10]
-        Loki[Loki<br/>Docker container<br/>:3100]
-        Grafana[Grafana<br/>Docker container<br/>:3000]
-        PromtailServer[Promtail<br/>Docker container]
-        Prometheus[Prometheus<br/>:9090]
-        SyslogServer[/var/log/syslog/]
-        DockerLogs[Docker container logs]
-    end
-
-    subgraph client-vm [client-vm - 10.10.10.20]
-        PromtailClient[Promtail<br/>Docker container]
-        SyslogClient[/var/log/syslog<br/>/var/log/auth.log/]
-    end
-
-    SyslogServer --> PromtailServer
-    DockerLogs --> PromtailServer
-    PromtailServer -->|push| Loki
-
-    SyslogClient --> PromtailClient
-    PromtailClient -->|push over labnet| Loki
-
-    Loki -->|data source| Grafana
-    Prometheus -->|data source| Grafana
+├── loki/
+│   └── loki-config.yaml
+├── prometheus/
+│   └── prometheus.yml
+├── promtail/
+│   └── promtail-config.yaml       # Promtail agent for server-vm
+├── promtail-client/
+│   └── promtail-config.yaml       # Promtail agent for client-vm (syslog, auth.log)
+├── .env.example                   # Template for the required variables
+├── docker-compose.yml
+├── README.md
+├── README-project9.md             # Project 9 write-up
+└── LICENSE
 ```
 
-### Components
+## Why node_exporter runs as a container on server-vm
 
-| Component | Location | Role |
-|---|---|---|
-| Loki | server-vm (Docker) | Log aggregation and storage |
-| Promtail (server) | server-vm (Docker) | Ships syslog + Docker container logs |
-| Promtail (client) | client-vm (Docker) | Ships syslog + auth.log over `labnet` |
-| Grafana | server-vm (Docker) | Unified query UI for logs (Loki) + metrics (Prometheus) |
+The first plan was a native node_exporter on `server-vm`, scraped from the Prometheus container. Every host-side address I tried (`10.10.10.10`, `172.17.0.1`, `172.19.0.1`) failed with `context deadline exceeded`, although `curl` from the VM's own shell worked on each one. UFW rules, the empty `DOCKER-USER` chain and IP forwarding were all ruled out.
 
-### Key Decisions
+Because three different "correct" addresses failed in exactly the same way, the problem was not the address. Traffic from any Docker bridge could not reach a host process on this VirtualBox NAT setup. The fix was to stop fighting the routing and run node_exporter as a container on the same `monitoring` network, with `pid: host` and read-only mounts of `/proc`, `/sys` and `/`. The metrics are the same as with a native install.
 
-- Promtail runs via Docker on both VMs rather than as a native binary. Grafana has deprecated standalone Promtail binary releases in favor of Grafana Alloy, so the Docker image was the reliable path for both hosts.
-- `client-vm` required a new Docker installation to support this.
-- Loki uses filesystem storage with a 7-day retention period.
-- `client-vm`'s Promtail pushes to Loki over `labnet` at `10.10.10.10:3100`.
+## Operational notes
 
-### Issues Resolved
+- **The VM clock must be correct.** After a snapshot restore or a paused VM, the runner failed with "registration has been deleted from the server" because the clock was days behind. Fix: chrony with `makestep 1 -1` so the clock can always be stepped back into line.
+- **A full host disk pauses VirtualBox VMs.** Keep at least 15 GB free on the host drive.
 
-1. YAML indentation break in `docker-compose.yml` when pasting new service blocks via GitHub's web editor — fixed with explicit 2-space indentation matching existing services.
-2. Promtail binary download 404s across multiple release tags — resolved by containerizing Promtail instead, since standalone binary distribution is being phased out.
-3. Grafana UI inaccessible from Windows host via `labnet` IP — resolved using `server-vm`'s existing NAT port-forwarding rule (`localhost:3000`).
-4. Loki data source added via Grafana API (`curl` POST to `/api/datasources`) rather than the UI, since `server-vm` has no confirmed browser.
+## Known limitations and next steps
 
-### Verification
+- Grafana dashboards and data sources are configured in the UI and stored in the `grafana_data` volume. Next: export them as JSON and provision them from the repository.
+- Add alert rules (Prometheus Alertmanager or Grafana alerting).
+- Migrate Promtail to Grafana Alloy, the maintained successor.
+- Tune cAdvisor to reduce its CPU use.
 
-- `docker compose ps` on `server-vm` shows all 6 containers (`cadvisor`, `grafana`, `loki`, `node-exporter`, `prometheus`, `promtail`) running.
-- Grafana Explore, querying `{job="syslog"}` and `{job="syslog", host="client-vm"}`, returns live log streams from both hosts with a log-volume histogram broken down by level.
+## License
 
-### Next Steps
-
-- Nginx SSL/TLS
-- WireGuard VPN
-- Active Directory on Windows Server
-- Consider migrating Promtail to Grafana Alloy in a future project, since Alloy is the actively maintained successor and a more current skill to demonstrate.
+See [LICENSE](LICENSE).
